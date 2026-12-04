@@ -240,6 +240,34 @@ orchestration. It runs BeforeTest → StartTest → KeepAlive loop → CheckResu
 			}
 		}
 
+		// version-collector events run now, before the test run exists, so their output can be
+		// sent as "version" in the first /api/test call. The --version flag wins.
+		if testVersion == "" {
+			versionCtx := scheduler.TestContext{
+				SystemUnderTest: config.SystemUnderTest,
+				Environment:     config.Environment,
+				Workload:        config.Workload,
+				Version:         effectiveVersion,
+				Variables:       variables,
+			}
+			for _, ec := range fullConfig.Events {
+				if ec.Type != "version-collector" {
+					continue
+				}
+				v, err := events.CollectVersion(ec.Command, versionCtx)
+				if err != nil {
+					if fullConfig.Scheduler.FailOnError {
+						fmt.Printf("Error in version-collector %q: %v\n", ec.Name, err)
+						os.Exit(1)
+					}
+					logger.Warn("version-collector failed, keeping version", "name", ec.Name, "version", effectiveVersion, "error", err)
+					continue
+				}
+				effectiveVersion = v
+				logger.Info("version collected", "name", ec.Name, "version", v)
+			}
+		}
+
 		// Parse durations
 		analysisStartOffsetSec, err := util.ParseISODurationToSeconds(effectiveAnalysisStartOffset)
 		if err != nil {
@@ -339,6 +367,13 @@ orchestration. It runs BeforeTest → StartTest → KeepAlive loop → CheckResu
 					Tags:     ec.Tags,
 				}))
 				logger.Debug("registered event", "type", "config-collector", "name", ec.Name)
+
+			case "version-collector":
+				// Already run at startup, see above
+
+			case "config-collector-powershell", "version-collector-powershell":
+				// Run separately by examples/Add-PerfanaTestRunConfig.ps1
+				logger.Debug("skipping event handled by PowerShell script", "type", ec.Type, "name", ec.Name)
 
 			default:
 				logger.Warn("unknown event type, skipping", "type", ec.Type, "name", ec.Name)

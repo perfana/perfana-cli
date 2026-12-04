@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- **New `version-collector` event.** It runs a command before the test starts and uses the output as the test run version, for example the version reported by the application under test. The `--version` flag still wins. See [configuration reference](docs/configuration-reference.md#type-version-collector).
+- **PowerShell script for test run config and version.** `examples/Add-PerfanaTestRunConfig.ps1` runs the `config-collector-powershell` and `version-collector-powershell` events from a `perfana.yaml` against an existing test run, or sends one value given on the command line. perfana-cli validates these event types and skips them.
+
 ## v0.10.0 (2026-11-26)
 
 ### Breaking changes

@@ -108,9 +108,10 @@ func runValidate(configPath string) error {
 				errors = append(errors, fmt.Sprintf("%s: command event should have at least one command hook", prefix))
 			}
 
-		case "config-collector":
+		case "config-collector", "config-collector-powershell":
+			// config-collector-powershell is run by examples/Add-PerfanaTestRunConfig.ps1, not by perfana-cli
 			if ec.Command == "" {
-				errors = append(errors, fmt.Sprintf("%s: config-collector requires 'command' field", prefix))
+				errors = append(errors, fmt.Sprintf("%s: %s requires 'command' field", prefix, ec.Type))
 			}
 			switch ec.Output {
 			case "key":
@@ -123,11 +124,16 @@ func runValidate(configPath string) error {
 				errors = append(errors, fmt.Sprintf("%s: output must be 'key', 'keys', or 'json' (got %q)", prefix, ec.Output))
 			}
 
+		case "version-collector", "version-collector-powershell":
+			if ec.Command == "" {
+				errors = append(errors, fmt.Sprintf("%s: %s requires 'command' field", prefix, ec.Type))
+			}
+
 		case "":
 			errors = append(errors, fmt.Sprintf("%s: event type is required", prefix))
 
 		default:
-			errors = append(errors, fmt.Sprintf("%s: unknown event type %q (expected 'command' or 'config-collector')", prefix, ec.Type))
+			errors = append(errors, fmt.Sprintf("%s: unknown event type %q (expected 'command', 'config-collector', 'version-collector', 'config-collector-powershell' or 'version-collector-powershell')", prefix, ec.Type))
 		}
 	}
 

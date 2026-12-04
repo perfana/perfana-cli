@@ -136,7 +136,7 @@ Events define actions that run at specific lifecycle points.
 | Field | Required | Default | Description |
 |-------|----------|---------|-------------|
 | `name` | Yes | | Event handler name |
-| `type` | Yes | | Event type: `command` or `config-collector` |
+| `type` | Yes | | Event type: `command`, `config-collector` or `version-collector`. `config-collector-powershell` and `version-collector-powershell` are accepted but skipped (see below) |
 | `continueOnKeepAliveParticipant` | No | `false` | Participate in keep-alive consensus (see below) |
 
 #### `continueOnKeepAliveParticipant` behavior
@@ -173,6 +173,30 @@ Collects configuration data before the test starts and sends it to Perfana. A co
 | `output` | Output format: `key` (single value) or `json` |
 | `key` | Config key name (when `output: key`) |
 | `tags` | Tags for the config entry |
+
+#### Type: `version-collector`
+
+Runs a command before the test starts and uses its output (trimmed) as the test run version, instead of `test.version`. The `--version` flag still wins: with it, version-collector events are not run. With several version-collector events, the last one that succeeds wins.
+
+The command runs before the test run exists, so `__testRunId__` is not available. The other placeholders and `test.variables` are. A command that fails, produces no output or produces more than 255 characters is an error: with `scheduler.failOnError: true` the test does not start; otherwise a warning is logged and the previous version is kept.
+
+| Field | Description |
+|-------|-------------|
+| `command` | Shell command that prints the version |
+
+```yaml
+- name: "app-version"
+  type: version-collector
+  command: "curl -sf http://myapp:8080/actuator/info | jq -r .build.version"
+```
+
+#### Types: `config-collector-powershell` and `version-collector-powershell`
+
+These take the same fields as `config-collector` and `version-collector`, but the command is PowerShell. perfana-cli validates them and then skips them. They are run by the PowerShell script `examples/Add-PerfanaTestRunConfig.ps1`, against an existing test run:
+
+```powershell
+.\Add-PerfanaTestRunConfig.ps1 -ConfigFile .\perfana.yaml -TestRunId <testRunId>
+```
 
 ## Overlay file
 
