@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.12.0 (2026-12-23)
+
+### Breaking changes
+
+- **The exit code of `run start` follows Perfana's overall result.** The CLI used to decide for itself from the SLO rows and the anomaly detection conclusion, so it could disagree with what Perfana shows. See [exit code](docs/command-reference.md#exit-code).
+
+  These now **pass**: a regression that was accepted or that the workload does not count, and an SLO that Perfana could not judge.
+
+  These now **fail**, where they used to exit 0, so some pipelines may turn red after upgrading:
+  - a run that Perfana marked invalid
+  - SLO checks or anomaly detection that ended in an error
+  - no result in time, or Perfana unreachable while waiting for it
+
+  A run without a verdict (`overall` is null, such as a first run without SLOs) passes with a warning.
+
+- **`run start` waits up to 30 minutes for the analysis**, up from 5, because running out of time now fails the run. Results also arrive about 20 seconds later: the CLI reads the run once more after the analysis, to catch a run that is marked invalid at the last moment.
+
+### Fixes
+
+- **A regression could be missed.** The CLI stopped waiting between the end of the SLO checks and the start of anomaly detection, and exited 0. It now waits until both are finished.
+- **No more crash when Perfana returns an error during the analysis.** The CLI retries.
+- The output says "no verdict" and "NOT JUDGED" instead of `FAIL`, and says when a regression was found but does not fail the run.
+
 ## v0.11.0 (2026-12-04)
 
 ### Features

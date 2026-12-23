@@ -78,23 +78,25 @@ type TestRunResult struct {
 	AnalysisStartOffset  int    `json:"analysis_start_offset"`
 	Completed            bool   `json:"completed"`
 	Abort                bool   `json:"abort"`
-	Valid                bool   `json:"valid"`
+	Valid                *bool  `json:"valid"` // nil = not judged
 	CompletionPercentage int    `json:"completion_percentage"`
 	Status               *struct {
 		LastUpdate       string `json:"lastUpdate"`
 		EvaluatingAdapt  string `json:"evaluatingAdapt"`
 		EvaluatingChecks string `json:"evaluatingChecks"`
 	} `json:"status"`
+	ReasonsNotValid    []string `json:"reasons_not_valid"`
 	ConsolidatedResult *struct {
-		Overall          bool `json:"overall"`
-		MeetsRequirement bool `json:"meetsRequirement"`
+		Overall *bool `json:"overall"` // nil = no verdict
 	} `json:"consolidated_result"`
 	ApplicationRelease string   `json:"application_release"`
 	Tags               []string `json:"tags"`
 	Annotations        []string `json:"annotations"`
 	IsChangepoint      bool     `json:"is_changepoint"`
 	AdaptConfig        struct {
-		Mode string `json:"mode"`
+		Mode                string `json:"mode"`
+		FailTestRun         *bool  `json:"failTestRun"`         // nil = true
+		DifferencesAccepted string `json:"differencesAccepted"` // TBD, ACCEPTED or DENIED
 	} `json:"adapt_config"`
 	SystemsUnderTest struct {
 		Name string `json:"name"`
@@ -111,7 +113,7 @@ type CheckRequirement struct {
 type CheckTarget struct {
 	Target           string  `json:"target"`
 	Value            float64 `json:"value"`
-	MeetsRequirement bool    `json:"meets_requirement"`
+	MeetsRequirement *bool   `json:"meets_requirement"` // nil = not judged
 }
 
 // CheckResult represents a single SLO check result.
@@ -120,7 +122,7 @@ type CheckResult struct {
 	PanelTitle       string           `json:"panel_title"`
 	MetricUnit       string           `json:"metric_unit"`
 	Message          string           `json:"message"`
-	MeetsRequirement bool             `json:"meets_requirement"`
+	MeetsRequirement *bool            `json:"meets_requirement"` // nil = not judged
 	PanelAverage     string           `json:"panel_average"`
 	Requirement      CheckRequirement `json:"requirement"`
 	Targets          []CheckTarget    `json:"targets"`

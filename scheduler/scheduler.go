@@ -1,11 +1,13 @@
 package scheduler
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
 	"perfana-cli/logger"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,7 +22,17 @@ const (
 	stopUIAbort            // abort flag set on test run via Perfana UI
 )
 
-const maxAnalysisRetries = 30 // 30 × 10 s = 5 min max
+// Variables so the tests can shorten them.
+var (
+	resultPollInterval = 10 * time.Second
+	completionTimeout  = 1 * time.Minute
+	analysisTimeout    = 30 * time.Minute
+	// Perfana's data sanity check can still mark the run invalid just after the
+	// analysis statuses are final, so the result is read again after this delay.
+	resultSettleDelay = 20 * time.Second
+)
+
+const maxResultErrors = 30 // consecutive failed polls, about 5 min
 
 // EventScheduler orchestrates the full test lifecycle:
 // BeforeTest → StartTest → KeepAlive loop (+ scheduled events) → CheckResults → AfterTest
@@ -126,7 +138,7 @@ func (s *EventScheduler) Run() error {
 		_ = s.runLifecyclePhase("AfterTest", func(e Event) error {
 			return e.AfterTest(s.TestContext)
 		})
-		return err
+		return errors.Join(checkErr, err)
 	}
 
 	// 7. AfterTest on all events
@@ -301,98 +313,110 @@ func (s *EventScheduler) runAbort() {
 	}
 }
 
-// checkPerfanaResults polls the Perfana API until the test run is completed,
-// retrying every 15 seconds for up to 60 seconds. Returns an error if the
-// test results indicate failure, so the CI job exits non-zero.
+// checkPerfanaResults waits for Perfana's analysis, reports the results and
+// returns an error unless the run passed or Perfana gave no verdict, so the CI
+// job exits non-zero.
 func (s *EventScheduler) checkPerfanaResults() error {
-	const (
-		pollInterval = 15 * time.Second
-		pollTimeout  = 60 * time.Second
-	)
-
-	deadline := time.Now().Add(pollTimeout)
-	for {
-		result, err := s.Client.GetTestRunStatus(s.testRunID)
-		if err != nil {
-			logger.Warn("failed to check results", "err", err)
-			return nil
-		}
-
-		if result.Completed {
-			// Wait for Perfana analysis to finish before fetching results.
-			result, err = s.waitForAnalysis()
-			if err != nil {
-				logger.Warn("timed out waiting for analysis", "err", err)
-				// Still print what we have.
-			}
-			s.logTestRunResult(result)
-			slosPassed := s.reportCheckResults(result)
-			adaptPassed := s.reportAdaptResults(result)
-			s.printDeepLink(result)
-			if !slosPassed || !adaptPassed {
-				return fmt.Errorf("test run failed: slos_passed=%v adapt_passed=%v", slosPassed, adaptPassed)
-			}
-			return nil
-		}
-
-		if time.Now().After(deadline) {
-			logger.Warn("timed out waiting for test run to complete", "test_run_id", s.testRunID)
-			return nil
-		}
-
-		logger.Info("test run not yet completed, retrying", "test_run_id", s.testRunID)
-		time.Sleep(pollInterval)
+	result, err := s.waitForResult()
+	if result != nil {
+		s.logTestRunResult(result)
+		s.reportCheckResults(result)
+		s.reportAdaptResults(result)
+		s.printDeepLink(result)
 	}
+	if err != nil {
+		return err
+	}
+	return verdict(result)
 }
 
-// waitForAnalysis polls until neither evaluatingAdapt nor evaluatingChecks is
-// IN_PROGRESS, retrying up to maxAnalysisRetries times before giving up.
-// A nil status means analysis has not started yet; the loop keeps waiting.
-func (s *EventScheduler) waitForAnalysis() (*perfana_client.TestRunResult, error) {
-	const pollInterval = 10 * time.Second
-	for attempt := 0; attempt < maxAnalysisRetries; attempt++ {
+// verdict turns Perfana's own result into the outcome of the run.
+func verdict(result *perfana_client.TestRunResult) error {
+	if checks, adapt := analysisStatus(result); checks == "ERROR" || adapt == "FAILED" {
+		return fmt.Errorf("perfana could not analyse the test run: evaluatingChecks=%s evaluatingAdapt=%s", checks, adapt)
+	}
+	if result.Valid != nil && !*result.Valid {
+		return fmt.Errorf("perfana marked the test run invalid: %s", strings.Join(result.ReasonsNotValid, "; "))
+	}
+	overall := overallResult(result)
+	if overall == nil {
+		logger.Warn("Perfana gave no verdict: nothing judged this test run, so it is not failed", "test_run_id", result.TestRunID)
+		return nil
+	}
+	if !*overall {
+		return errors.New("perfana's overall result is FAIL")
+	}
+	return nil
+}
+
+func overallResult(result *perfana_client.TestRunResult) *bool {
+	if result.ConsolidatedResult == nil {
+		return nil
+	}
+	return result.ConsolidatedResult.Overall
+}
+
+func analysisStatus(result *perfana_client.TestRunResult) (checks, adapt string) {
+	if result.Status == nil {
+		return "", ""
+	}
+	return result.Status.EvaluatingChecks, result.Status.EvaluatingAdapt
+}
+
+// analysisFinal reports whether both analyses ended. An absent status is not
+// final: evaluatingAdapt only appears some time after the SLO checks are done.
+func analysisFinal(result *perfana_client.TestRunResult) bool {
+	checks, adapt := analysisStatus(result)
+	checksFinal := checks == "COMPLETED" || checks == "NOT_CONFIGURED" || checks == "ERROR"
+	adaptFinal := adapt == "COMPLETED" || adapt == "NO_BASELINES_FOUND" || adapt == "FAILED"
+	return checksFinal && adaptFinal
+}
+
+// waitForResult polls until the run is completed and its analysis is final,
+// retrying on API errors. On a timeout it returns an error together with the
+// last known result, which is nil if there never was one.
+func (s *EventScheduler) waitForResult() (*perfana_client.TestRunResult, error) {
+	var last *perfana_client.TestRunResult
+	start := time.Now()
+	failures := 0
+	settled := false
+	for {
+		delay := resultPollInterval
 		result, err := s.Client.GetTestRunStatus(s.testRunID)
 		if err != nil {
-			return nil, err
+			failures++
+			if failures >= maxResultErrors {
+				return last, fmt.Errorf("could not get the test run result from Perfana: %w", err)
+			}
+			logger.Warn("failed to get test run result, retrying", "attempt", failures, "max", maxResultErrors, "err", err)
+		} else {
+			failures = 0
+			last = result
+			checks, adapt := analysisStatus(result)
+			switch {
+			case !result.Completed:
+				if time.Since(start) > completionTimeout {
+					return last, fmt.Errorf("no result: Perfana did not complete the test run within %s", completionTimeout)
+				}
+				logger.Info("test run not yet completed, retrying", "test_run_id", s.testRunID)
+			case !analysisFinal(result):
+				settled = false
+				logger.Info("waiting for analysis", "evaluatingChecks", checks, "evaluatingAdapt", adapt)
+			case settled:
+				return result, nil
+			default:
+				settled = true
+				delay = resultSettleDelay
+			}
 		}
-		if result.Status == nil || (result.Status.EvaluatingAdapt == "" && result.Status.EvaluatingChecks == "") {
-			logger.Info("waiting for analysis to start", "attempt", attempt+1, "max", maxAnalysisRetries)
-			time.Sleep(pollInterval)
-			continue
+		if time.Since(start) > analysisTimeout {
+			return last, fmt.Errorf("no result: Perfana did not finish the analysis within %s", analysisTimeout)
 		}
-		adaptDone := result.Status.EvaluatingAdapt != "IN_PROGRESS"
-		checksDone := result.Status.EvaluatingChecks != "IN_PROGRESS"
-		if adaptDone && checksDone {
-			return result, nil
-		}
-		if result.Status.EvaluatingAdapt == "FAILED" || result.Status.EvaluatingChecks == "FAILED" || result.Status.EvaluatingChecks == "ERROR" {
-			logger.Warn("analysis reached terminal failure state, stopping wait", "evaluatingAdapt", result.Status.EvaluatingAdapt, "evaluatingChecks", result.Status.EvaluatingChecks)
-			return result, nil
-		}
-		if !adaptDone {
-			logger.Info("adapt analysis in progress, waiting", "evaluatingAdapt", result.Status.EvaluatingAdapt, "attempt", attempt+1, "max", maxAnalysisRetries)
-		}
-		if !checksDone {
-			logger.Info("checks analysis in progress, waiting", "evaluatingChecks", result.Status.EvaluatingChecks, "attempt", attempt+1, "max", maxAnalysisRetries)
-		}
-		time.Sleep(pollInterval)
+		time.Sleep(delay)
 	}
-	result, err := s.Client.GetTestRunStatus(s.testRunID)
-	if err != nil {
-		return nil, err
-	}
-	return result, fmt.Errorf("analysis still in progress after %d retries", maxAnalysisRetries)
 }
 
 func (s *EventScheduler) logTestRunResult(result *perfana_client.TestRunResult) {
-	consolidated := "none"
-	if result.ConsolidatedResult != nil {
-		if result.ConsolidatedResult.Overall {
-			consolidated = "PASS"
-		} else {
-			consolidated = "FAIL"
-		}
-	}
 	logger.Info("test run result",
 		"test_run_id", result.TestRunID,
 		"system", result.SystemsUnderTest.Name,
@@ -400,13 +424,23 @@ func (s *EventScheduler) logTestRunResult(result *perfana_client.TestRunResult) 
 		"workload", result.Workload,
 		"release", result.ApplicationRelease,
 		"duration_s", result.Duration,
-		"valid", result.Valid,
-		"consolidated_result", consolidated,
+		"valid", passFail(result.Valid, "true", "false", "unknown"),
+		"consolidated_result", passFail(overallResult(result), "PASS", "FAIL", "no verdict"),
 		"changepoint", result.IsChangepoint,
 	)
 }
 
-func (s *EventScheduler) reportCheckResults(result *perfana_client.TestRunResult) bool {
+func passFail(b *bool, yes, no, unknown string) string {
+	if b == nil {
+		return unknown
+	}
+	if *b {
+		return yes
+	}
+	return no
+}
+
+func (s *EventScheduler) reportCheckResults(result *perfana_client.TestRunResult) {
 	checks, err := s.Client.GetCheckResults(
 		s.testRunID,
 		result.SystemsUnderTest.Name,
@@ -415,25 +449,19 @@ func (s *EventScheduler) reportCheckResults(result *perfana_client.TestRunResult
 	)
 	if err != nil {
 		logger.Warn("failed to get check results", "err", err)
-		return true // don't fail CI on fetch error
+		return
 	}
 
-	pass, fail := 0, 0
+	count := map[string]int{}
 	for _, c := range checks {
-		if c.MeetsRequirement {
-			pass++
-		} else {
-			fail++
-		}
+		count[passFail(c.MeetsRequirement, "PASS", "FAIL", "NOT JUDGED")]++
 	}
 
 	fmt.Fprintf(os.Stdout, "\n── SLO Check Results ─────────────────────────────────────────\n")
-	fmt.Fprintf(os.Stdout, "   total=%-4d  pass=%-4d  fail=%d\n\n", len(checks), pass, fail)
+	fmt.Fprintf(os.Stdout, "   total=%-4d  pass=%-4d  fail=%-4d  not judged=%d\n\n",
+		len(checks), count["PASS"], count["FAIL"], count["NOT JUDGED"])
 	for _, c := range checks {
-		status := "PASS"
-		if !c.MeetsRequirement {
-			status = "FAIL"
-		}
+		status := passFail(c.MeetsRequirement, "PASS", "FAIL", "NOT JUDGED")
 		fmt.Fprintf(os.Stdout, "   [%s]  %-55s  avg=%-12s  req: %s %.4g %s\n",
 			status,
 			truncate(c.DashboardLabel+" / "+c.PanelTitle, 55),
@@ -442,19 +470,35 @@ func (s *EventScheduler) reportCheckResults(result *perfana_client.TestRunResult
 		)
 	}
 	fmt.Fprintln(os.Stdout)
-
-	return fail == 0
 }
 
-func (s *EventScheduler) reportAdaptResults(result *perfana_client.TestRunResult) bool {
+// ignoredRegressionReason says why a regression does not fail the run, or
+// returns "" when it does.
+func ignoredRegressionReason(result *perfana_client.TestRunResult) string {
+	cfg := result.AdaptConfig
+	overall := overallResult(result)
+	switch {
+	case cfg.Mode == "BASELINE":
+		return "the workload is in Baseline mode"
+	case cfg.DifferencesAccepted == "ACCEPTED":
+		return "it was accepted in Perfana"
+	case cfg.DifferencesAccepted != "DENIED" && cfg.FailTestRun != nil && !*cfg.FailTestRun:
+		return "the workload does not fail test runs on a regression"
+	case overall != nil && *overall:
+		return "Perfana's overall result is PASS"
+	}
+	return ""
+}
+
+func (s *EventScheduler) reportAdaptResults(result *perfana_client.TestRunResult) {
 	adapt, err := s.Client.GetAdaptConclusion(s.testRunID)
 	if err != nil {
 		logger.Warn("failed to get adapt conclusion", "err", err)
-		return true // don't fail CI on fetch error
+		return
 	}
 	if adapt == nil {
 		logger.Info("no adapt conclusion available", "test_run_id", s.testRunID)
-		return true
+		return
 	}
 
 	isBaseline := result.AdaptConfig.Mode == "BASELINE"
@@ -486,12 +530,12 @@ func (s *EventScheduler) reportAdaptResults(result *perfana_client.TestRunResult
 			i.ChangePct,
 		)
 	}
-	fmt.Fprintln(os.Stdout)
-
-	if isBaseline {
-		return true
+	if adapt.Conclusion == "REGRESSION" {
+		if reason := ignoredRegressionReason(result); reason != "" {
+			fmt.Fprintf(os.Stdout, "   Regression found, but it does not fail the run: %s\n", reason)
+		}
 	}
-	return adapt.Conclusion != "REGRESSION"
+	fmt.Fprintln(os.Stdout)
 }
 
 func truncate(s string, n int) string {
