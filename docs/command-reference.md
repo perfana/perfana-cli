@@ -78,6 +78,23 @@ Durations use ISO 8601 format:
 5. **CheckResults** - queries Perfana for analysis results
 6. **AfterTest** - runs post-test cleanup events
 
+### Exit code
+
+`run start` follows the overall result Perfana gives the test run. It waits up to 1 minute for Perfana to complete the run and up to 30 minutes in total for the analysis.
+
+| Outcome | Exit code |
+|---------|-----------|
+| Overall result is a pass | 0 |
+| No verdict: no SLOs and nothing to compare with, or a Baseline-mode run without SLOs | 0, with a warning |
+| Overall result is a fail | 1 |
+| Run marked invalid | 1 |
+| SLO checks or anomaly detection could not be completed | 1 |
+| No result in time, or Perfana unreachable for about 5 minutes | 1 |
+
+A regression that does not fail the run (accepted, Baseline mode, or a workload set not to fail on regressions) is still printed. SLOs that Perfana could not judge are shown as `NOT JUDGED`.
+
+The exit code is also 1 on configuration errors, when the run is aborted by a signal, and when an event fails while `scheduler.failOnError` is `true`.
+
 ### Example
 
 ```bash
